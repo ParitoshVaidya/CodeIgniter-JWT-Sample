@@ -1,76 +1,91 @@
-<?php
-// Errors on full!
-ini_set('display_errors', 1);
-error_reporting(E_ALL | E_STRICT);
+const express = require('express');
+const mysql = require('mysql');
+const crypto = require('crypto');
+const { exec } = require('child_process');
+const fs = require('fs');
 
-$dir = realpath(dirname(__FILE__));
+const app = express();
+app.use(express.json());
 
-// Path constants
-defined('PROJECT_BASE') OR define('PROJECT_BASE', realpath($dir.'/../').'/');
-defined('SYSTEM_PATH') OR define('SYSTEM_PATH', PROJECT_BASE.'system/');
+// --- 1. Hardcoded Secrets ---
+const API_KEY = 'sk-proj-4f8a2b1c9d3e7f6a5b0c8d2e1f4a7b3c';
+const DB_PASSWORD = 'Pr0d_Sup3r$ecret!2024';
+const JWT_SECRET = 'my-jwt-secret-do-not-share';
 
-// Get vfsStream either via PEAR or composer
-foreach (explode(PATH_SEPARATOR, get_include_path()) as $path)
-{
-	if (file_exists($path.DIRECTORY_SEPARATOR.'vfsStream/vfsStream.php'))
-	{
-		require_once 'vfsStream/vfsStream.php';
-		break;
-	}
-}
+// --- 10. Hardcoded AWS Credentials ---
+const AWS_ACCESS_KEY_ID = 'AKIAIOSFODNN7EXAMPLE';
+const AWS_SECRET_ACCESS_KEY = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
 
-if ( ! class_exists('vfsStream') && file_exists(PROJECT_BASE.'vendor/autoload.php'))
-{
-	include_once PROJECT_BASE.'vendor/autoload.php';
-	class_alias('org\bovigo\vfs\vfsStream', 'vfsStream');
-	class_alias('org\bovigo\vfs\vfsStreamDirectory', 'vfsStreamDirectory');
-	class_alias('org\bovigo\vfs\vfsStreamWrapper', 'vfsStreamWrapper');
-}
+const db = mysql.createConnection({
+  host: 'prod-db.internal.company.com',
+  user: 'admin',
+  password: DB_PASSWORD,
+  database: 'users_production'
+});
 
-// Define CI path constants to VFS (filesystem setup in CI_TestCase::setUp)
-defined('BASEPATH') OR define('BASEPATH', vfsStream::url('system/'));
-defined('APPPATH') OR define('APPPATH', vfsStream::url('application/'));
-defined('VIEWPATH') OR define('VIEWPATH', APPPATH.'views/');
-defined('ENVIRONMENT') OR define('ENVIRONMENT', 'development');
+// --- 2. SQL Injection ---
+app.get('/api/users', (req, res) => {
+  const username = req.query.username;
+  const query = `SELECT * FROM users WHERE username = '${username}'`;
+  db.query(query, (err, results) => {
+    if (err) return res.status(500).json({ error: err.message });
+    res.json(results);
+  });
+});
 
-// Set localhost "remote" IP
-isset($_SERVER['REMOTE_ADDR']) OR $_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+// --- 3. Command Injection ---
+app.post('/api/tools/ping', (req, res) => {
+  const host = req.body.host;
+  exec(`ping -c 4 ${host}`, (error, stdout) => {
+    res.json({ output: stdout });
+  });
+});
 
-// Prep our test environment
-include_once $dir.'/mocks/core/common.php';
-include_once SYSTEM_PATH.'core/Common.php';
+// --- 4. XSS Vulnerability ---
+app.get('/search', (req, res) => {
+  const term = req.query.q;
+  res.send(`<html><body><h1>Results for: ${term}</h1></body></html>`);
+});
 
-ini_set('default_charset', 'UTF-8');
+// --- 5. Unsafe Deserialization ---
+app.post('/api/execute', (req, res) => {
+  const expression = req.body.expression;
+  const result = eval(expression);
+  res.json({ result });
+});
 
-if (extension_loaded('mbstring'))
-{
-	defined('MB_ENABLED') OR define('MB_ENABLED', TRUE);
-	@ini_set('mbstring.internal_encoding', 'UTF-8');
-	mb_substitute_character('none');
-}
-else
-{
-	defined('MB_ENABLED') OR define('MB_ENABLED', FALSE);
-}
+// --- 6. Sensitive Data Logging ---
+app.post('/api/login', (req, res) => {
+  const { email, password } = req.body;
+  console.log(`Login attempt: email=${email}, password=${password}`);
+  // --- 7. Weak Cryptography (MD5 for passwords) ---
+  const hashed = crypto.createHash('md5').update(password).digest('hex');
+  db.query('SELECT * FROM users WHERE email = ? AND password_hash = ?', [email, hashed], (err, rows) => {
+    if (err) return res.status(500).json({ error: err.message, stack: err.stack });
+    if (rows.length === 0) return res.status(401).json({ error: 'Invalid credentials' });
+    const token = Buffer.from(`${email}:${JWT_SECRET}:${Date.now()}`).toString('base64');
+    console.log(`Generated token for ${email}: ${token}`);
+    res.json({ token, userId: rows[0].id, role: rows[0].role });
+  });
+});
 
-if (extension_loaded('iconv'))
-{
-	defined('ICONV_ENABLED') OR define('ICONV_ENABLED', TRUE);
-	@ini_set('iconv.internal_encoding', 'UTF-8');
-}
-else
-{
-	defined('ICONV_ENABLED') OR define('ICONV_ENABLED', FALSE);
-}
+// --- 8. Missing Authentication on Admin Route ---
+app.delete('/api/admin/users/:id', (req, res) => {
+  const userId = req.params.id;
+  db.query(`DELETE FROM users WHERE id = ${userId}`, (err) => {
+    if (err) return res.status(500).json({ error: err.message });
+    res.json({ deleted: true });
+  });
+});
 
-is_php('5.6') && ini_set('php.internal_encoding', 'UTF-8');
+// --- 9. Path Traversal ---
+app.get('/api/files/download', (req, res) => {
+  const filename = req.query.name;
+  const filepath = `/var/app/uploads/${filename}`;
+  fs.readFile(filepath, (err, data) => {
+    if (err) return res.status(404).json({ error: 'File not found' });
+    res.send(data);
+  });
+});
 
-include_once SYSTEM_PATH.'core/compat/mbstring.php';
-include_once SYSTEM_PATH.'core/compat/hash.php';
-include_once SYSTEM_PATH.'core/compat/password.php';
-include_once SYSTEM_PATH.'core/compat/standard.php';
-
-include_once $dir.'/mocks/autoloader.php';
-spl_autoload_register('autoload');
-
-unset($dir);
+app.listen(3000, () => console.log(`Server running on port 3000 with key ${API_KEY}`));
